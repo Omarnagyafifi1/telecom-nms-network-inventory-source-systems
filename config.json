@@ -1,0 +1,30 @@
+{
+  "seed": 42,
+  "output_dir": "output/source_data",
+  "format": "both",
+  "batch_size": 50000,
+  "start_time": "2026-01-01T00:00:00",
+  "days": 30,
+  "measurement_period_sec": 900,
+  "dirty_record_rate": 0.30,
+  "bad_value_rate": 0.30,
+  "counts": {
+    "site": 500,
+    "network_element": 1500,
+    "cell": 3500,
+    "geographic_area": 100,
+    "coverage_area": 600,
+    "cell_coverage": 7000,
+    "pm_measurement": 10000000,
+    "alarm_event": 100000,
+    "maintenance_work_order": 10000
+  },
+  "sqlserver": {
+    "driver": "ODBC Driver 18 for SQL Server",
+    "server": "localhost",
+    "database": "TelecomSourceDemo",
+    "trusted_connection": true,
+    "trust_server_certificate": true,
+    "batch_size": 5000
+  }
+}
