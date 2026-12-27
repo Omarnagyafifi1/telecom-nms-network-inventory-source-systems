@@ -5,3 +5,4 @@ venv/
 .env
 .env.*
 output/
+*.lock

@@ -19,6 +19,8 @@ later warehouse stage; they are not created as source-system tables here.
 - quality_manifest.csv and quality_summary.json report intentionally dirty
   rows and the affected fields. They are generated with the datasets and are
   not part of either source schema.
+- pipeline_audit_log.csv is the project-wide execution history. This generator
+  appends one row with the same columns for each success or failure.
 
 ## Setup and run
 
@@ -38,6 +40,20 @@ counts, date window, seed, output format, or batch size in config.json before
 running. The generator refuses to write into a non-empty destination; choose a
 new output directory for another run.
 
+Each run appends a row to pipeline_audit_log.csv beside config.json. Existing
+pipeline rows stay in place. Use `--audit-log-path` to select another CSV with
+the same header, for example a shared project log. The log records the run ID,
+pipeline/source names, UTC start and end times, status, processed/failed row
+counts, last successful step, failed step, error text, and retry count. It helps
+the team check whether a pipeline ran, how much it handled, where it stopped,
+and whether someone should investigate or rerun it. The current generator does
+not automatically retry failed runs, so retry_count remains zero. A CSV log is
+suitable for a project demo or a single shared file; for concurrent production
+pipelines across machines, use a central database or observability service.
+records_failed counts rows in a failed SQL Server insert batch when that count
+is known; a configuration or file-output error can have zero failed rows even
+though the pipeline status is FAILED.
+
 To load the generated rows into an already-created SQL Server database, set the
 server/database options in config.json and run:
 
@@ -47,6 +63,12 @@ The SQL Server loader uses Windows integrated authentication by default. For
 SQL authentication, set trusted_connection to false and provide SQLSERVER_UID
 and SQLSERVER_PASSWORD as environment variables. It uses pyodbc fast batch
 insertion; it does not create the database or execute DDL.
+
+The SQL Server path is currently an initial-load mode: all nine target source
+tables must be empty before loading. Batch commits mean a late failure can leave
+earlier batches committed, so clean or reload through a controlled reset before
+retrying that load. The audit log records the failure and the step where it
+occurred.
 
 To use a smaller dataset for a demo, lower the table counts in config.json.
 For example, setting PM to 10,000 and the remaining event/master counts to

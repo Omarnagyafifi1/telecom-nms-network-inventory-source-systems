@@ -6,14 +6,27 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import logging
 import os
 import random
+import re
 import sys
+import uuid
 from collections import defaultdict
 from dataclasses import dataclass
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Callable, Iterable, Iterator, Mapping, Sequence
+
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
+
+try:
+    import msvcrt
+except ImportError:
+    msvcrt = None
 
 try:
     import pyarrow as pa
@@ -21,6 +34,25 @@ try:
 except ImportError:
     pa = None
     pq = None
+
+
+LOGGER = logging.getLogger("telecom_source_generator")
+AUDIT_FIELDS = (
+    "run_id", "pipeline_name", "source_system", "start_time", "end_time",
+    "duration_seconds", "run_status", "records_processed", "records_failed",
+    "last_successful_step", "failed_step", "error_message", "retry_count",
+)
+
+
+@dataclass
+class PipelineRunContext:
+    run_id: str
+    start_time: datetime
+    current_step: str = "CONFIGURATION"
+    last_successful_step: str = ""
+    records_processed: int = 0
+    records_failed: int = 0
+    retry_count: int = 0
 
 
 VENDORS = ("Huawei", "Ericsson", "Nokia")
@@ -842,7 +874,12 @@ def _table_row_stream(
 
 
 class SqlServerBatchLoader:
-    def __init__(self, settings: Mapping[str, object], batch_size: int):
+    def __init__(
+        self,
+        settings: Mapping[str, object],
+        batch_size: int,
+        run_context: PipelineRunContext | None = None,
+    ):
         try:
             import pyodbc
         except ImportError as exc:
@@ -852,6 +889,7 @@ class SqlServerBatchLoader:
         self.pyodbc = pyodbc
         self.settings = settings
         self.batch_size = batch_size
+        self.run_context = run_context
         self.connection = None
         self.cursor = None
         self.buffers: dict[str, list[dict[str, object]]] = defaultdict(list)
@@ -877,9 +915,25 @@ class SqlServerBatchLoader:
                     "Set SQLSERVER_UID and SQLSERVER_PASSWORD for SQL authentication."
                 )
             pieces.extend((f"UID={user}", f"PWD={password}"))
-        self.connection = self.pyodbc.connect(";".join(pieces), autocommit=False)
-        self.cursor = self.connection.cursor()
-        self.cursor.fast_executemany = True
+        try:
+            self.connection = self.pyodbc.connect(";".join(pieces), autocommit=False)
+            self.cursor = self.connection.cursor()
+            self.cursor.fast_executemany = True
+            for table in TABLE_ORDER:
+                schema = SCHEMA_FOR_TABLE[table]
+                self.cursor.execute(f"SELECT TOP (1) 1 FROM [{schema}].[{table}]")
+                if self.cursor.fetchone() is not None:
+                    raise RuntimeError(
+                        "SQL Server source tables must be empty for this initial-load "
+                        f"mode; [{schema}].[{table}] already contains rows."
+                    )
+        except Exception:
+            if self.connection is not None:
+                self.connection.rollback()
+                self.connection.close()
+            self.connection = None
+            self.cursor = None
+            raise
 
     def add(self, table: str, row: dict[str, object]) -> None:
         buffer = self.buffers[table]
@@ -900,23 +954,39 @@ class SqlServerBatchLoader:
             f"VALUES ({placeholders})"
         )
         values = [tuple(row.get(column) for column in columns) for row in buffer]
-        self.cursor.executemany(statement, values)
-        self.connection.commit()
-        buffer.clear()
+        try:
+            self.cursor.executemany(statement, values)
+            self.connection.commit()
+            buffer.clear()
+        except Exception:
+            self.connection.rollback()
+            if self.run_context is not None:
+                self.run_context.records_failed += len(buffer)
+            raise
 
-    def close(self) -> None:
-        if self.cursor is not None:
-            for table in TABLE_ORDER:
-                self.flush(table)
-            self.cursor.close()
-        if self.connection is not None:
-            self.connection.close()
+    def close(self, commit_pending: bool) -> None:
+        try:
+            if self.cursor is not None:
+                try:
+                    if commit_pending:
+                        for table in TABLE_ORDER:
+                            self.flush(table)
+                    else:
+                        self.connection.rollback()
+                        for buffer in self.buffers.values():
+                            buffer.clear()
+                finally:
+                    self.cursor.close()
+        finally:
+            if self.connection is not None:
+                self.connection.close()
 
 
 def generate(
     config: Mapping[str, object],
     output_dir: Path,
     load_sqlserver: bool = False,
+    run_context: PipelineRunContext | None = None,
 ) -> dict[str, object]:
     validate_config(config)
     if output_dir.exists() and any(output_dir.iterdir()):
@@ -932,7 +1002,13 @@ def generate(
         settings = config.get("sqlserver")
         if not isinstance(settings, Mapping):
             raise ValueError("sqlserver settings must be an object in config.json")
-        loader = SqlServerBatchLoader(settings, int(settings.get("batch_size", 5000)))
+        if run_context is not None:
+            run_context.current_step = "SQLSERVER_PREFLIGHT"
+        loader = SqlServerBatchLoader(
+            settings,
+            int(settings.get("batch_size", 5000)),
+            run_context=run_context,
+        )
         loader.open()
 
     summary: dict[str, object] = {
@@ -950,12 +1026,15 @@ def generate(
     total_eligible = 0
     total_eligible_dirty = 0
     total_corrupted = 0
+    load_complete = False
     try:
         with manifest_path.open("w", newline="", encoding="utf-8") as manifest_stream:
             manifest_writer = csv.DictWriter(manifest_stream, fieldnames=manifest_fields)
             manifest_writer.writeheader()
             sources = make_table_sources(config)
             for table in TABLE_ORDER:
+                if run_context is not None:
+                    run_context.current_step = f"PROCESS_{table.upper()}"
                 csv_stream = None
                 csv_writer = None
                 if output_format in {"csv", "both"}:
@@ -987,6 +1066,8 @@ def generate(
                             if len(batch) >= int(config["batch_size"]):
                                 _write_parquet_batch(table, batch, output_dir, part_numbers)
                                 batch.clear()
+                        if run_context is not None:
+                            run_context.records_processed += 1
                     if batch:
                         _write_parquet_batch(table, batch, output_dir, part_numbers)
                 finally:
@@ -1000,9 +1081,13 @@ def generate(
                 total_corrupted += int(table_stats["corrupted_business_values"])
                 if loader is not None:
                     loader.flush(table)
+                if run_context is not None:
+                    run_context.last_successful_step = f"PROCESS_{table.upper()}"
+                    run_context.current_step = "FINALIZE_QUALITY_SUMMARY"
+        load_complete = True
     finally:
         if loader is not None:
-            loader.close()
+            loader.close(commit_pending=load_complete)
 
     summary["totals"] = {
         "rows": total_rows,
@@ -1021,6 +1106,9 @@ def generate(
     with (output_dir / "quality_summary.json").open("w", encoding="utf-8") as stream:
         json.dump(summary, stream, indent=2)
         stream.write("\n")
+    if run_context is not None:
+        run_context.last_successful_step = "FINALIZE_QUALITY_SUMMARY"
+        run_context.current_step = ""
     return summary
 
 
@@ -1034,10 +1122,105 @@ def _resolve_output_dir(
     return target
 
 
+def _resolve_audit_log_path(
+    config_path: Path,
+    config: Mapping[str, object] | None,
+    override: str | None,
+) -> Path:
+    configured_value = (
+        str(config.get("audit_log_path", "output/pipeline_audit_log.csv"))
+        if config is not None
+        else "output/pipeline_audit_log.csv"
+    )
+    target = Path(override if override else configured_value)
+    if not target.is_absolute():
+        target = (config_path.parent / target).resolve()
+    return target
+
+
+def append_pipeline_audit_record(path: Path, record: Mapping[str, object]) -> None:
+    """Append one row using the project-wide pipeline audit CSV contract."""
+    if tuple(record.keys()) != AUDIT_FIELDS:
+        raise ValueError("Audit record fields must match the shared audit-log contract.")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = path.with_suffix(path.suffix + ".lock")
+    with lock_path.open("a+b") as lock_stream:
+        lock_stream.seek(0, os.SEEK_END)
+        if lock_stream.tell() == 0:
+            lock_stream.write(b"\0")
+            lock_stream.flush()
+        lock_stream.seek(0)
+        if os.name == "nt":
+            if msvcrt is None:
+                raise RuntimeError("Windows file locking is unavailable.")
+            msvcrt.locking(lock_stream.fileno(), msvcrt.LK_LOCK, 1)
+            unlock = lambda: msvcrt.locking(lock_stream.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            if fcntl is None:
+                raise RuntimeError("POSIX file locking is unavailable.")
+            fcntl.flock(lock_stream.fileno(), fcntl.LOCK_EX)
+            unlock = lambda: fcntl.flock(lock_stream.fileno(), fcntl.LOCK_UN)
+        try:
+            is_new_file = not path.exists() or path.stat().st_size == 0
+            if not is_new_file:
+                with path.open("r", newline="", encoding="utf-8-sig") as existing:
+                    existing_header = next(csv.reader(existing), None)
+                if tuple(existing_header or ()) != AUDIT_FIELDS:
+                    raise ValueError(
+                        f"Audit log header does not match the shared contract: {path}"
+                    )
+                with path.open("rb") as existing_bytes:
+                    existing_bytes.seek(-1, os.SEEK_END)
+                    if existing_bytes.read(1) not in {b"\n", b"\r"}:
+                        with path.open("ab") as repair_stream:
+                            repair_stream.write(b"\n")
+            with path.open("a", newline="", encoding="utf-8") as stream:
+                writer = csv.DictWriter(stream, fieldnames=AUDIT_FIELDS)
+                if is_new_file:
+                    writer.writeheader()
+                writer.writerow(record)
+                stream.flush()
+                os.fsync(stream.fileno())
+        finally:
+            unlock()
+
+
+def _make_audit_record(
+    context: PipelineRunContext,
+    end_time: datetime,
+    run_status: str,
+    error: Exception | None = None,
+) -> dict[str, object]:
+    error_message = ""
+    if error is not None:
+        error_message = f"{type(error).__name__}: {error}"
+        error_message = re.sub(
+            r"(?i)\b(password|pwd|token|secret|uid)\s*=\s*([^;\s]+)",
+            r"\1=[REDACTED]",
+            error_message,
+        )[:2000]
+    return {
+        "run_id": context.run_id,
+        "pipeline_name": "Telecom_Source_Generation",
+        "source_system": "NMS+Inventory",
+        "start_time": context.start_time.isoformat(),
+        "end_time": end_time.isoformat(),
+        "duration_seconds": round((end_time - context.start_time).total_seconds(), 3),
+        "run_status": run_status,
+        "records_processed": context.records_processed,
+        "records_failed": context.records_failed,
+        "last_successful_step": context.last_successful_step,
+        "failed_step": context.current_step if run_status == "FAILED" else "",
+        "error_message": error_message,
+        "retry_count": context.retry_count,
+    }
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", default="config.json", help="Path to JSON generator config")
     parser.add_argument("--output-dir", help="Override config output_dir")
+    parser.add_argument("--audit-log-path", help="Override config audit_log_path")
     parser.add_argument(
         "--load-sqlserver",
         action="store_true",
@@ -1045,12 +1228,56 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
     config_path = Path(args.config).resolve()
+    run_context = PipelineRunContext(
+        run_id=f"RUN-{uuid.uuid4().hex.upper()}",
+        start_time=datetime.now(timezone.utc),
+    )
+    audit_path = _resolve_audit_log_path(
+        config_path, None, args.audit_log_path
+    )
+    config: dict[str, object] | None = None
+    output_dir: Path | None = None
+    summary: dict[str, object] | None = None
+    error: Exception | None = None
     try:
         config = load_config(config_path)
+        audit_path = _resolve_audit_log_path(
+            config_path, config, args.audit_log_path
+        )
         output_dir = _resolve_output_dir(config_path, config, args.output_dir)
-        summary = generate(config, output_dir, load_sqlserver=args.load_sqlserver)
-    except (OSError, ValueError, RuntimeError) as exc:
+        run_context.current_step = "GENERATE_SOURCE_DATA"
+        summary = generate(
+            config,
+            output_dir,
+            load_sqlserver=args.load_sqlserver,
+            run_context=run_context,
+        )
+    except KeyboardInterrupt:
+        error = KeyboardInterrupt("Pipeline run interrupted by user.")
+        run_context.current_step = run_context.current_step or "PIPELINE_INTERRUPTED"
+        print(f"ERROR: {error}", file=sys.stderr)
+    except Exception as exc:
+        error = exc
+        run_context.current_step = run_context.current_step or "PIPELINE_RUN"
+        LOGGER.exception("Pipeline run failed.")
         print(f"ERROR: {exc}", file=sys.stderr)
+
+    end_time = datetime.now(timezone.utc)
+    run_status = "SUCCESS" if error is None else "FAILED"
+    try:
+        append_pipeline_audit_record(
+            audit_path,
+            _make_audit_record(run_context, end_time, run_status, error),
+        )
+    except Exception as audit_error:
+        LOGGER.exception("Could not append the pipeline audit record.")
+        print(f"ERROR: Could not append pipeline audit record: {audit_error}", file=sys.stderr)
+        return 3
+    if error is not None:
+        print(f"Audit record: {audit_path}", file=sys.stderr)
+        return 130 if isinstance(error, KeyboardInterrupt) else 2
+    if summary is None or output_dir is None:
+        print("ERROR: Pipeline ended without a result.", file=sys.stderr)
         return 2
     totals = summary["totals"]
     print(f"Generated {totals['rows']:,} rows in {output_dir}")
@@ -1061,6 +1288,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "of eligible values within dirty rows"
     )
     print(f"Quality manifest: {output_dir / 'quality_manifest.csv'}")
+    print(f"Pipeline audit: {audit_path}")
     return 0
 
 

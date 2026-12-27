@@ -1,0 +1,4 @@
+﻿run_id,pipeline_name,source_system,start_time,end_time,duration_seconds,run_status,records_processed,records_failed,last_successful_step,failed_step,error_message,retry_count
+RUN001,CRM_Ingestion,CRM,2026-12-27 09:00:00,2026-12-27 09:00:12,12,SUCCESS,1000,0,CRM_INGESTION,,,0
+RUN002,CDR_Ingestion,CDR,2026-12-27 09:01:00,2026-12-27 09:02:35,95,SUCCESS,5000,0,CDR_INGESTION,,,0
+RUN003,Monitoring_Ingestion,Monitoring,2026-12-27 09:03:00,2026-12-27 09:03:18,18,FAILED,0,0,,DATA_VALIDATION,Missing tower_id,1

@@ -1,6 +1,7 @@
 {
   "seed": 42,
   "output_dir": "output/source_data",
+  "audit_log_path": "pipeline_audit_log.csv",
   "format": "both",
   "batch_size": 50000,
   "start_time": "2026-01-01T00:00:00",
