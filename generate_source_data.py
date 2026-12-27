@@ -7,9 +7,11 @@ import argparse
 import csv
 import json
 import logging
+import math
 import os
 import random
 import re
+import shutil
 import sys
 import uuid
 from collections import defaultdict
@@ -351,15 +353,26 @@ def validate_config(config: Mapping[str, object]) -> None:
     missing = [key for key in required if key not in config]
     if missing:
         raise ValueError(f"Missing config keys: {', '.join(missing)}")
-    if config["format"] not in {"csv", "parquet", "both"}:
+    if not isinstance(config["format"], str) or config["format"] not in {
+        "csv", "parquet", "both"
+    }:
         raise ValueError("format must be csv, parquet, or both")
-    if int(config["batch_size"]) < 1:
-        raise ValueError("batch_size must be at least 1")
-    if int(config["days"]) < 1 or int(config["measurement_period_sec"]) < 1:
-        raise ValueError("days and measurement_period_sec must be positive")
+
+    def require_integer(name: str, value: object, minimum: int) -> int:
+        if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
+            raise ValueError(f"{name} must be an integer greater than or equal to {minimum}")
+        return value
+
+    require_integer("seed", config["seed"], 0)
+    require_integer("batch_size", config["batch_size"], 1)
+    require_integer("days", config["days"], 1)
+    require_integer("measurement_period_sec", config["measurement_period_sec"], 1)
     for key in ("dirty_record_rate", "bad_value_rate"):
-        rate = float(config[key])
-        if not 0 <= rate <= 1:
+        value = config[key]
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ValueError(f"{key} must be a finite number between 0 and 1")
+        rate = float(value)
+        if not math.isfinite(rate) or not 0 <= rate <= 1:
             raise ValueError(f"{key} must be between 0 and 1")
     if float(config["bad_value_rate"]) > float(config["dirty_record_rate"]):
         raise ValueError(
@@ -373,12 +386,15 @@ def validate_config(config: Mapping[str, object]) -> None:
     if missing_counts:
         raise ValueError(f"Missing table counts: {', '.join(missing_counts)}")
     for name in TABLE_ORDER:
-        if int(counts[name]) < 0:
-            raise ValueError(f"Count for {name} cannot be negative")
+        require_integer(f"counts.{name}", counts[name], 0)
     for name in ("site", "network_element", "cell", "geographic_area", "coverage_area"):
-        if int(counts[name]) < 1:
-            raise ValueError(f"Count for {name} must be at least 1")
+        require_integer(f"counts.{name}", counts[name], 1)
     _parse_datetime(str(config["start_time"]), "start_time")
+    for name in ("output_dir", "audit_log_path"):
+        if name in config and (
+            not isinstance(config[name], str) or not config[name].strip()
+        ):
+            raise ValueError(f"{name} must be a non-empty string")
 
 
 def load_config(config_path: Path) -> dict[str, object]:
@@ -895,15 +911,51 @@ class SqlServerBatchLoader:
         self.buffers: dict[str, list[dict[str, object]]] = defaultdict(list)
 
     def open(self) -> None:
-        driver = str(self.settings.get("driver", "ODBC Driver 18 for SQL Server"))
-        server = str(self.settings.get("server", "localhost"))
-        database = str(self.settings.get("database", "TelecomSourceDemo"))
-        trusted = bool(self.settings.get("trusted_connection", True))
+        driver_value = self.settings.get("driver", "ODBC Driver 18 for SQL Server")
+        server_value = self.settings.get("server", "localhost")
+        database_value = self.settings.get("database", "TelecomSourceDemo")
+        if any(
+            not isinstance(value, str) or not value.strip()
+            for value in (driver_value, server_value, database_value)
+        ):
+            raise ValueError("SQL Server driver, server, and database must be non-empty strings")
+        driver = driver_value
+        server = server_value
+        database = database_value
+        lock_resource_value = self.settings.get(
+            "application_lock_resource", f"{database}:telecom-source-initial-load"
+        )
+        if not isinstance(lock_resource_value, str):
+            raise ValueError("sqlserver.application_lock_resource must be a string")
+        lock_resource = lock_resource_value.strip()
+        lock_timeout_ms = self.settings.get("application_lock_timeout_ms", 30000)
+        if not lock_resource or len(lock_resource) > 255:
+            raise ValueError(
+                "sqlserver.application_lock_resource must contain 1 to 255 characters"
+            )
+        if (
+            isinstance(lock_timeout_ms, bool)
+            or not isinstance(lock_timeout_ms, int)
+            or not 0 <= lock_timeout_ms <= 2147483647
+        ):
+            raise ValueError(
+                "sqlserver.application_lock_timeout_ms must be an integer from 0 to 2147483647"
+            )
+        trusted = self.settings.get("trusted_connection", True)
+        trust_server_certificate = self.settings.get("trust_server_certificate", False)
+        if not isinstance(trusted, bool):
+            raise ValueError("sqlserver.trusted_connection must be true or false")
+        if not isinstance(trust_server_certificate, bool):
+            raise ValueError("sqlserver.trust_server_certificate must be true or false")
+
+        def brace_connection_value(value: str) -> str:
+            return "{" + value.replace("}", "}}") + "}"
+
         pieces = [
-            f"DRIVER={{{driver}}}",
-            f"SERVER={server}",
-            f"DATABASE={database}",
-            f"TrustServerCertificate={'yes' if self.settings.get('trust_server_certificate', True) else 'no'}",
+            f"DRIVER={brace_connection_value(driver)}",
+            f"SERVER={brace_connection_value(server)}",
+            f"DATABASE={brace_connection_value(database)}",
+            f"TrustServerCertificate={'yes' if trust_server_certificate else 'no'}",
         ]
         if trusted:
             pieces.append("Trusted_Connection=yes")
@@ -914,11 +966,31 @@ class SqlServerBatchLoader:
                 raise RuntimeError(
                     "Set SQLSERVER_UID and SQLSERVER_PASSWORD for SQL authentication."
                 )
-            pieces.extend((f"UID={user}", f"PWD={password}"))
+            pieces.extend((
+                f"UID={brace_connection_value(user)}",
+                f"PWD={brace_connection_value(password)}",
+            ))
         try:
             self.connection = self.pyodbc.connect(";".join(pieces), autocommit=False)
             self.cursor = self.connection.cursor()
             self.cursor.fast_executemany = True
+            self.cursor.execute(
+                """
+                DECLARE @lock_result INT;
+                EXEC @lock_result = sys.sp_getapplock
+                    @Resource = ?, @LockMode = 'Exclusive',
+                    @LockOwner = 'Session', @LockTimeout = ?;
+                SELECT @lock_result;
+                """,
+                lock_resource,
+                lock_timeout_ms,
+            )
+            lock_result = self.cursor.fetchone()
+            if lock_result is None or int(lock_result[0]) < 0:
+                raise RuntimeError(
+                    "Could not acquire the SQL Server initial-load application lock "
+                    f"within {lock_timeout_ms} ms."
+                )
             for table in TABLE_ORDER:
                 schema = SCHEMA_FOR_TABLE[table]
                 self.cursor.execute(f"SELECT TOP (1) 1 FROM [{schema}].[{table}]")
@@ -927,10 +999,24 @@ class SqlServerBatchLoader:
                         "SQL Server source tables must be empty for this initial-load "
                         f"mode; [{schema}].[{table}] already contains rows."
                     )
+            # End the preflight transaction. The session-owned application lock
+            # remains held while the later data transaction is built.
+            self.connection.commit()
         except Exception:
             if self.connection is not None:
-                self.connection.rollback()
-                self.connection.close()
+                try:
+                    self.connection.rollback()
+                except Exception:
+                    pass
+                try:
+                    if self.cursor is not None:
+                        self.cursor.close()
+                except Exception:
+                    pass
+                try:
+                    self.connection.close()
+                except Exception:
+                    pass
             self.connection = None
             self.cursor = None
             raise
@@ -939,7 +1025,15 @@ class SqlServerBatchLoader:
         buffer = self.buffers[table]
         buffer.append(row)
         if len(buffer) >= self.batch_size:
-            self.flush(table)
+            try:
+                self.flush(table)
+            except Exception:
+                if self.run_context is not None:
+                    self.run_context.records_failed = max(
+                        self.run_context.records_failed,
+                        self.run_context.records_processed + 1,
+                    )
+                raise
 
     def flush(self, table: str) -> None:
         buffer = self.buffers[table]
@@ -956,30 +1050,67 @@ class SqlServerBatchLoader:
         values = [tuple(row.get(column) for column in columns) for row in buffer]
         try:
             self.cursor.executemany(statement, values)
-            self.connection.commit()
             buffer.clear()
         except Exception:
             self.connection.rollback()
             if self.run_context is not None:
-                self.run_context.records_failed += len(buffer)
+                self.run_context.records_failed = max(
+                    self.run_context.records_failed,
+                    self.run_context.records_processed,
+                )
             raise
 
     def close(self, commit_pending: bool) -> None:
+        connection = self.connection
+        cursor = self.cursor
         try:
-            if self.cursor is not None:
+            if connection is not None:
+                if commit_pending:
+                    for table in TABLE_ORDER:
+                        self.flush(table)
+                    connection.commit()
+                else:
+                    connection.rollback()
+                    for buffer in self.buffers.values():
+                        buffer.clear()
+        except Exception:
+            if connection is not None:
                 try:
-                    if commit_pending:
-                        for table in TABLE_ORDER:
-                            self.flush(table)
-                    else:
-                        self.connection.rollback()
-                        for buffer in self.buffers.values():
-                            buffer.clear()
-                finally:
-                    self.cursor.close()
+                    connection.rollback()
+                except Exception as rollback_error:
+                    LOGGER.warning(
+                        "SQL Server rollback also failed: %s",
+                        _safe_error_message(rollback_error),
+                    )
+            if self.run_context is not None:
+                self.run_context.records_failed = max(
+                    self.run_context.records_failed,
+                    self.run_context.records_processed,
+                )
+            raise
         finally:
-            if self.connection is not None:
-                self.connection.close()
+            try:
+                if cursor is not None:
+                    try:
+                        cursor.close()
+                    except Exception as close_error:
+                        LOGGER.warning(
+                            "Could not close SQL Server cursor: %s",
+                            _safe_error_message(close_error),
+                        )
+            finally:
+                try:
+                    if connection is not None:
+                        try:
+                            connection.close()
+                        except Exception as close_error:
+                            LOGGER.warning(
+                                "Could not close SQL Server connection: %s",
+                                _safe_error_message(close_error),
+                            )
+                finally:
+                    self.cursor = None
+                    self.connection = None
 
 
 def generate(
@@ -989,45 +1120,51 @@ def generate(
     run_context: PipelineRunContext | None = None,
 ) -> dict[str, object]:
     validate_config(config)
-    if output_dir.exists() and any(output_dir.iterdir()):
+    output_dir = Path(os.path.abspath(os.fspath(output_dir)))
+    if output_dir == output_dir.parent:
+        raise ValueError("output_dir must be a directory below the filesystem root")
+    if os.path.lexists(output_dir):
         raise FileExistsError(
-            f"Output directory is not empty: {output_dir}. Choose a new output_dir."
+            f"Output path already exists: {output_dir}. Choose a new output_dir."
         )
-    output_dir.mkdir(parents=True, exist_ok=True)
     output_format = str(config["format"])
     if output_format in {"parquet", "both"} and pa is None:
         raise RuntimeError("Parquet output requires pyarrow. Install requirements.txt.")
-    loader = None
-    if load_sqlserver:
-        settings = config.get("sqlserver")
-        if not isinstance(settings, Mapping):
-            raise ValueError("sqlserver settings must be an object in config.json")
-        if run_context is not None:
-            run_context.current_step = "SQLSERVER_PREFLIGHT"
-        loader = SqlServerBatchLoader(
-            settings,
-            int(settings.get("batch_size", 5000)),
-            run_context=run_context,
-        )
-        loader.open()
-
-    summary: dict[str, object] = {
-        "seed": int(config["seed"]),
-        "dirty_record_rate_target": float(config["dirty_record_rate"]),
-        "bad_value_rate_target_over_all_eligible_values": float(config["bad_value_rate"]),
-        "tables": {},
-    }
-    manifest_path = output_dir / "quality_manifest.csv"
-    manifest_fields = (
-        "schema_name", "table_name", "source_row_id", "issue_types", "affected_fields"
+    output_dir.parent.mkdir(parents=True, exist_ok=True)
+    staging_dir = output_dir.with_name(
+        f".{output_dir.name}.staging-{uuid.uuid4().hex}"
     )
-    total_rows = 0
-    total_dirty = 0
-    total_eligible = 0
-    total_eligible_dirty = 0
-    total_corrupted = 0
-    load_complete = False
+    staging_dir.mkdir()
+    loader = None
     try:
+        if load_sqlserver:
+            settings = config.get("sqlserver")
+            if not isinstance(settings, Mapping):
+                raise ValueError("sqlserver settings must be an object in config.json")
+            if run_context is not None:
+                run_context.current_step = "SQLSERVER_PREFLIGHT"
+            loader = SqlServerBatchLoader(
+                settings,
+                int(settings.get("batch_size", 5000)),
+                run_context=run_context,
+            )
+            loader.open()
+
+        summary: dict[str, object] = {
+            "seed": int(config["seed"]),
+            "dirty_record_rate_target": float(config["dirty_record_rate"]),
+            "bad_value_rate_target_over_all_eligible_values": float(config["bad_value_rate"]),
+            "tables": {},
+        }
+        manifest_path = staging_dir / "quality_manifest.csv"
+        manifest_fields = (
+            "schema_name", "table_name", "source_row_id", "issue_types", "affected_fields"
+        )
+        total_rows = 0
+        total_dirty = 0
+        total_eligible = 0
+        total_eligible_dirty = 0
+        total_corrupted = 0
         with manifest_path.open("w", newline="", encoding="utf-8") as manifest_stream:
             manifest_writer = csv.DictWriter(manifest_stream, fieldnames=manifest_fields)
             manifest_writer.writeheader()
@@ -1038,7 +1175,7 @@ def generate(
                 csv_stream = None
                 csv_writer = None
                 if output_format in {"csv", "both"}:
-                    csv_dir = output_dir / "csv" / SCHEMA_FOR_TABLE[table]
+                    csv_dir = staging_dir / "csv" / SCHEMA_FOR_TABLE[table]
                     csv_dir.mkdir(parents=True, exist_ok=True)
                     csv_stream = (csv_dir / f"{table}.csv").open(
                         "w", newline="", encoding="utf-8"
@@ -1049,10 +1186,10 @@ def generate(
                     csv_writer.writeheader()
                 batch: list[dict[str, object]] = []
                 part_numbers: defaultdict[str, int] = defaultdict(int)
-                stream = _table_row_stream(
-                    table, sources[table], config, manifest_writer, summary
-                )
                 try:
+                    stream = _table_row_stream(
+                        table, sources[table], config, manifest_writer, summary
+                    )
                     for row in stream:
                         if csv_writer is not None:
                             csv_writer.writerow({
@@ -1064,12 +1201,12 @@ def generate(
                         if output_format in {"parquet", "both"}:
                             batch.append(row)
                             if len(batch) >= int(config["batch_size"]):
-                                _write_parquet_batch(table, batch, output_dir, part_numbers)
+                                _write_parquet_batch(table, batch, staging_dir, part_numbers)
                                 batch.clear()
                         if run_context is not None:
                             run_context.records_processed += 1
                     if batch:
-                        _write_parquet_batch(table, batch, output_dir, part_numbers)
+                        _write_parquet_batch(table, batch, staging_dir, part_numbers)
                 finally:
                     if csv_stream is not None:
                         csv_stream.close()
@@ -1084,32 +1221,54 @@ def generate(
                 if run_context is not None:
                     run_context.last_successful_step = f"PROCESS_{table.upper()}"
                     run_context.current_step = "FINALIZE_QUALITY_SUMMARY"
-        load_complete = True
-    finally:
-        if loader is not None:
-            loader.close(commit_pending=load_complete)
 
-    summary["totals"] = {
-        "rows": total_rows,
-        "dirty_rows": total_dirty,
-        "dirty_record_rate_actual": total_dirty / total_rows if total_rows else 0,
-        "eligible_business_values_in_all_rows": total_eligible,
-        "eligible_business_values_in_dirty_rows": total_eligible_dirty,
-        "corrupted_business_values_in_dirty_rows": total_corrupted,
-        "corrupted_value_rate_within_dirty_rows": (
-            total_corrupted / total_eligible_dirty if total_eligible_dirty else 0
-        ),
-        "corrupted_value_rate_over_all_eligible_values": (
-            total_corrupted / total_eligible if total_eligible else 0
-        ),
-    }
-    with (output_dir / "quality_summary.json").open("w", encoding="utf-8") as stream:
-        json.dump(summary, stream, indent=2)
-        stream.write("\n")
-    if run_context is not None:
-        run_context.last_successful_step = "FINALIZE_QUALITY_SUMMARY"
-        run_context.current_step = ""
-    return summary
+        summary["totals"] = {
+            "rows": total_rows,
+            "dirty_rows": total_dirty,
+            "dirty_record_rate_actual": total_dirty / total_rows if total_rows else 0,
+            "eligible_business_values_in_all_rows": total_eligible,
+            "eligible_business_values_in_dirty_rows": total_eligible_dirty,
+            "corrupted_business_values_in_dirty_rows": total_corrupted,
+            "corrupted_value_rate_within_dirty_rows": (
+                total_corrupted / total_eligible_dirty if total_eligible_dirty else 0
+            ),
+            "corrupted_value_rate_over_all_eligible_values": (
+                total_corrupted / total_eligible if total_eligible else 0
+            ),
+        }
+        with (staging_dir / "quality_summary.json").open("w", encoding="utf-8") as stream:
+            json.dump(summary, stream, indent=2)
+            stream.write("\n")
+        if run_context is not None:
+            run_context.current_step = "PUBLISH_OUTPUT"
+        if os.path.lexists(output_dir):
+            raise FileExistsError(
+                f"Output path appeared during generation: {output_dir}. "
+                "Choose a new output_dir."
+            )
+        os.rename(staging_dir, output_dir)
+        if loader is not None:
+            if run_context is not None:
+                run_context.current_step = "SQLSERVER_COMMIT"
+            loader.close(commit_pending=True)
+        if run_context is not None:
+            run_context.last_successful_step = (
+                "SQLSERVER_COMMIT" if load_sqlserver else "PUBLISH_OUTPUT"
+            )
+            run_context.current_step = ""
+        return summary
+    finally:
+        if loader is not None and loader.connection is not None:
+            loader.close(commit_pending=False)
+        if os.path.lexists(staging_dir):
+            expected_parent = output_dir.parent.resolve()
+            resolved_staging = staging_dir.resolve()
+            if (
+                resolved_staging.parent != expected_parent
+                or not staging_dir.name.startswith(f".{output_dir.name}.staging-")
+            ):
+                raise RuntimeError(f"Refusing to remove unexpected staging path: {staging_dir}")
+            shutil.rmtree(staging_dir)
 
 
 def _resolve_output_dir(
@@ -1185,20 +1344,22 @@ def append_pipeline_audit_record(path: Path, record: Mapping[str, object]) -> No
             unlock()
 
 
+def _safe_error_message(error: Exception) -> str:
+    message = f"{type(error).__name__}: {error}"
+    return re.sub(
+        r"(?i)\b(password|pwd|token|secret|uid)\s*=\s*(\{(?:[^}]|\}\})*\}|[^;\s]+)",
+        r"\1=[REDACTED]",
+        message,
+    )[:2000]
+
+
 def _make_audit_record(
     context: PipelineRunContext,
     end_time: datetime,
     run_status: str,
     error: Exception | None = None,
 ) -> dict[str, object]:
-    error_message = ""
-    if error is not None:
-        error_message = f"{type(error).__name__}: {error}"
-        error_message = re.sub(
-            r"(?i)\b(password|pwd|token|secret|uid)\s*=\s*([^;\s]+)",
-            r"\1=[REDACTED]",
-            error_message,
-        )[:2000]
+    error_message = _safe_error_message(error) if error is not None else ""
     return {
         "run_id": context.run_id,
         "pipeline_name": "Telecom_Source_Generation",
@@ -1259,8 +1420,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     except Exception as exc:
         error = exc
         run_context.current_step = run_context.current_step or "PIPELINE_RUN"
-        LOGGER.exception("Pipeline run failed.")
-        print(f"ERROR: {exc}", file=sys.stderr)
+        safe_message = _safe_error_message(exc)
+        LOGGER.error("Pipeline run failed at %s: %s", run_context.current_step, safe_message)
+        print(f"ERROR: {safe_message}", file=sys.stderr)
 
     end_time = datetime.now(timezone.utc)
     run_status = "SUCCESS" if error is None else "FAILED"
@@ -1270,8 +1432,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             _make_audit_record(run_context, end_time, run_status, error),
         )
     except Exception as audit_error:
-        LOGGER.exception("Could not append the pipeline audit record.")
-        print(f"ERROR: Could not append pipeline audit record: {audit_error}", file=sys.stderr)
+        safe_message = _safe_error_message(audit_error)
+        LOGGER.error("Could not append pipeline audit record: %s", safe_message)
+        print(f"ERROR: Could not append pipeline audit record: {safe_message}", file=sys.stderr)
         return 3
     if error is not None:
         print(f"Audit record: {audit_path}", file=sys.stderr)

@@ -25,7 +25,9 @@
     "server": "localhost",
     "database": "TelecomSourceDemo",
     "trusted_connection": true,
-    "trust_server_certificate": true,
+    "trust_server_certificate": false,
+    "application_lock_resource": "TelecomSourceDemo:source-initial-load",
+    "application_lock_timeout_ms": 30000,
     "batch_size": 5000
   }
 }

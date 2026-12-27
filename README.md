@@ -37,8 +37,11 @@ Generate the configured 10 million PM rows plus the other source data:
 
 The default destination is output/source_data beside config.json. Change the
 counts, date window, seed, output format, or batch size in config.json before
-running. The generator refuses to write into a non-empty destination; choose a
-new output directory for another run.
+running. Choose a destination path that does not already exist. The generator
+writes into a temporary sibling directory and publishes the finished directory
+with one rename after all files and the quality summary are complete. A failed
+generation removes its temporary output, so readers do not mistake an
+incomplete run for a finished dataset.
 
 Each run appends a row to pipeline_audit_log.csv beside config.json. Existing
 pipeline rows stay in place. Use `--audit-log-path` to select another CSV with
@@ -62,13 +65,28 @@ server/database options in config.json and run:
 The SQL Server loader uses Windows integrated authentication by default. For
 SQL authentication, set trusted_connection to false and provide SQLSERVER_UID
 and SQLSERVER_PASSWORD as environment variables. It uses pyodbc fast batch
-insertion; it does not create the database or execute DDL.
+insertion; it does not create the database or execute DDL. TLS certificate
+validation is enabled by default. For a local SQL Server with a self-signed
+certificate, set trust_server_certificate to true only for that local demo.
 
-The SQL Server path is currently an initial-load mode: all nine target source
-tables must be empty before loading. Batch commits mean a late failure can leave
-earlier batches committed, so clean or reload through a controlled reset before
-retrying that load. The audit log records the failure and the step where it
-occurred.
+The SQL Server path is an initial-load mode: all nine target source tables must
+be empty before loading. The loader acquires a database-scoped exclusive
+application lock before checking them, preventing two copies of this loader
+from starting at the same time. Inserts are sent in batches, then committed as
+one transaction after generation finishes. A failed generation or SQL insert
+rolls back the whole SQL transaction; it does not leave a partial load. Because
+the transaction covers the full dataset, size the SQL Server transaction log
+and free disk for the configured volume. After a successful load the tables
+contain data, so a fresh full load requires an intentional operator-managed
+reset. The audit log records the failure step and affected row counts. This
+lock coordinates copies of this loader; other ingestion tools must use the
+same lock resource to coordinate with it.
+
+The finished CSV/Parquet output is published before the SQL transaction commits.
+If the final SQL commit fails, the output folder still contains a complete
+generated dataset and the audit row reports `SQLSERVER_COMMIT` as the failed
+step. Choose another output path for a retry; the script does not delete a
+published dataset automatically.
 
 To use a smaller dataset for a demo, lower the table counts in config.json.
 For example, setting PM to 10,000 and the remaining event/master counts to
